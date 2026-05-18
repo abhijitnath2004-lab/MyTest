@@ -1,67 +1,77 @@
-# Fyers Supertrend Bot (1H)
+# Fyers Supertrend Options Bot (1H)
 
-A small Python bot that trades a single symbol on the Fyers v3 API based on
-the **Supertrend** indicator computed on **1-hour candles**.
+A Python bot that trades **vertical credit spreads** on Fyers v3 based on a
+**Supertrend(10, 3)** signal computed on **1-hour candles** of an underlying
+(e.g. NIFTY50, BANKNIFTY).
+
+## Strategy
+
+| Supertrend flip | Action |
+|-----------------|--------|
+| Red -> **Green** (bullish) | **Bull put spread**: SELL PE near 0.40 \|delta\|, BUY PE near 0.20 \|delta\| |
+| Green -> **Red** (bearish) | **Bear call spread**: SELL CE near 0.40 \|delta\|, BUY CE near 0.20 \|delta\| |
+| Opposite flip | Square off both legs of the active spread, then open the new spread |
+
+- Both legs use the **same expiry**, chosen as the soonest one with at least
+  **6 trading sessions** remaining (configurable).
+- Deltas are computed locally using Black-Scholes + bisection IV (Fyers'
+  option-chain endpoint does not return greeks).
 
 ## Files
 
 | File | Purpose |
 |------|---------|
-| `config.py` | All credentials and trading parameters (reads from `.env`). |
-| `supertrend.py` | Pure-Python Supertrend indicator (ATR + trailing bands). |
-| `fyers_auth.py` | Helper to obtain a Fyers v3 access token via the auth-code flow. |
-| `supertrend_bot.py` | The main bot loop: fetch candles, compute signal, place orders. |
-| `requirements.txt` | Python dependencies. |
-| `.env.example` | Template for environment variables. |
+| `config.py` / `.env.example` | All credentials and strategy parameters |
+| `supertrend.py` | Supertrend indicator (ATR + trailing bands) |
+| `greeks.py` | Black-Scholes price/IV/delta (no SciPy needed) |
+| `option_chain.py` | Expiry picker + delta-based strike selection |
+| `fyers_auth.py` | Fyers v3 access-token helper |
+| `supertrend_bot.py` | Main loop: fetch candles, detect flips, trade spreads |
+| `requirements.txt` | Python dependencies |
 
 ## Setup
 
 ```bash
 pip install -r requirements.txt
-cp .env.example .env
-# edit .env with your Fyers app id, secret key, etc.
+cp .env.example .env       # fill in client_id, secret, etc.
+python fyers_auth.py       # paste auth_code, copy access token to .env
 ```
 
-## Get an access token
+Important env vars:
 
 ```bash
-python fyers_auth.py
+UNDERLYING=NSE:NIFTY50-INDEX
+NUM_LOTS=1
+LOT_SIZE=75                # verify for the contract you trade
+SHORT_DELTA=0.40
+LONG_DELTA=0.20
+MIN_TRADING_SESSIONS=6
+DRY_RUN=true
 ```
 
-1. It prints a login URL. Open it in a browser and log in.
-2. Fyers redirects you to your redirect URI with `?auth_code=...` in the URL.
-3. Paste the `auth_code` into the prompt.
-4. The script prints the access token. Put it into `.env` as
-   `FYERS_ACCESS_TOKEN=...`.
-
-> Access tokens are valid roughly until the next trading day. You will need
-> to regenerate it daily.
-
-## Run the bot
+## Run
 
 ```bash
-# Paper-trade first (no real orders are placed):
-DRY_RUN=true python supertrend_bot.py
-
-# Once you are confident, switch to live:
-DRY_RUN=false python supertrend_bot.py
+DRY_RUN=true  python supertrend_bot.py    # paper-trade
+DRY_RUN=false python supertrend_bot.py    # live
 ```
 
-## Strategy summary
+State is persisted to `bot_state.json` so the bot remembers open legs across
+restarts.
 
-- Resolution: `60` (1-hour candles).
-- Indicator: Supertrend with `period = 10`, `multiplier = 3.0` (configurable).
-- Signal: act on the **most recently closed** candle, never the in-progress one.
-  - Flip from down-trend to up-trend -> close any short, open long.
-  - Flip from up-trend to down-trend -> close any long, open short.
-- Order type: market (`type=2`), product type: `INTRADAY` by default.
+## Caveats
 
-## Important caveats
-
+- **Lot size**: NIFTY/BANKNIFTY contract sizes change. Confirm `LOT_SIZE` for
+  your current contract before going live.
+- **Trading-session counting**: weekday-based; does NOT subtract NSE holidays.
+  For exact accounting, plug in the official holiday list inside
+  `option_chain.trading_sessions_between`.
+- **Delta accuracy**: derived from the chain's mid/LTP; illiquid strikes can
+  yield distorted IVs. The bot already filters NaN deltas.
+- **Margin**: bull-put / bear-call spreads should run under `MARGIN`/`NRML`
+  product. The bot buys the hedge **first** and squares off the short leg
+  **first** so you are never naked-short for more than one tick.
+- **Stop loss**: there is no price-based stop. The "stop loss" is the
+  Supertrend flip itself, exactly as specified.
 - This is a reference implementation, not financial advice. Test thoroughly
-  on `DRY_RUN=true` and with small quantities before scaling up.
-- Short-selling cash equity intraday is allowed (`INTRADAY`), but **not**
-  with `CNC`. Adjust `PRODUCT_TYPE` to match what you intend to trade.
-- The bot does not implement stop-loss, position sizing, or slippage models.
-  Add those before going live with meaningful capital.
-- Make sure the system clock is correct; the Fyers history API depends on it.
+  on `DRY_RUN=true` before risking capital.
